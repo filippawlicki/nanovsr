@@ -185,3 +185,66 @@ class NanoVSR(nn.Module):
                 module.switch_to_deploy()
 
         self.deploy = True
+
+
+class NanoVSROneway(nn.Module):
+    """Strictly unidirectional NanoVSR (-ONEWAY in the paper): no backward branch, no look-ahead.
+
+    ``step`` upscales one frame at a time and carries the recurrent state, so a live
+    stream needs no frame buffering. ``forward`` runs a whole clip and is equivalent
+    to calling ``step`` on every frame in order.
+    """
+
+    def __init__(self, num_feat=32, num_blocks=8, deploy=False):
+        super(NanoVSROneway, self).__init__()
+        self.num_feat = num_feat
+        self.deploy = deploy
+
+        self.feat_extract = RepVGGBlock(3, num_feat, deploy=deploy)
+        self.forward_net = nn.Sequential(*[RepVGGBlock(num_feat, num_feat, deploy=deploy) for _ in range(num_blocks)])
+        self.fusion = nn.Conv2d(num_feat, num_feat, 1, 1, 0, bias=True)
+
+        self.upsample1 = PixelShuffleBlock(num_feat, num_feat, upscale_factor=2)
+        self.upsample2 = PixelShuffleBlock(num_feat, 32, upscale_factor=2)
+        self.conv_last = nn.Conv2d(32, 3, 3, 1, 1, bias=True)
+
+    def init_state(self, x):
+        """Zero state for a stream of frames shaped like x: [B, 3, H, W]."""
+        b, _, h, w = x.shape
+        return x.new_zeros(b, self.num_feat, h, w)
+
+    def step(self, x, state=None):
+        """Upscale one frame.
+
+        x: [B, 3, H, W] in [0, 1]; state: the value returned by the previous call, or
+        None for the first frame. Returns (sr [B, 3, 4H, 4W], new_state [B, F, H, W]).
+        """
+        if state is None:
+            state = self.init_state(x)
+        state = self.forward_net(self.feat_extract(x) + state)
+
+        out = self.upsample1(self.fusion(state))
+        out = self.upsample2(out)
+        out = self.conv_last(out)
+        base = F.interpolate(x, scale_factor=4, mode='bilinear', align_corners=False)
+        return out + base, state
+
+    def forward(self, x):
+        state = None
+        outputs = []
+        for i in range(x.size(1)):
+            out, state = self.step(x[:, i, ...], state)
+            outputs.append(out)
+        return torch.stack(outputs, dim=1)
+
+    def switch_to_deploy(self):
+        if self.deploy:
+            return
+
+        for module in self.modules():
+            if module is self:
+                continue
+            if hasattr(module, 'switch_to_deploy'):
+                module.switch_to_deploy()
+
+        self.deploy = True

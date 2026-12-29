@@ -1,16 +1,18 @@
 """Upscale a video (or a directory of frames) 4x with NanoVSR.
 
-Frames are processed in chunks (default T=15, the paper's edge setting) to bound
-memory on long videos. --compare writes a side-by-side LR vs. NanoVSR video.
+Weights are downloaded to checkpoints/ on first use. The bidirectional models process
+frames in chunks (default T=15, the paper's edge setting) to bound memory on long
+videos; the unidirectional model (226k-oneway) streams frame by frame with no look-ahead. --compare writes
+a side-by-side bicubic vs. NanoVSR video.
 
 If ffmpeg is on PATH, output is encoded with libx264 (CRF 18) and the original
 audio/metadata are muxed back in; otherwise it falls back to OpenCV's mp4v
 writer (video only). No extra Python dependencies are required either way.
 
 Examples:
-    python demo.py --checkpoint checkpoints/nanovsr_644k.pth --input clip.mp4
-    python demo.py --checkpoint checkpoints/nanovsr_644k.pth --input clip.mp4 --compare
-    python demo.py --checkpoint checkpoints/nanovsr_644k.pth --input frames_dir/ --fps 30
+    python demo.py --input clip.mp4
+    python demo.py --input clip.mp4 --model 226k-oneway --compare
+    python demo.py --input frames_dir/ --fps 30 --checkpoint path/to/custom.pth
 """
 
 import os
@@ -27,7 +29,8 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from utils import load_model, img2tensor_batch
+from models.nanovsr import NanoVSROneway
+from utils import PRETRAINED, get_pretrained, load_model, img2tensor_batch
 
 SCALE = 4
 
@@ -99,8 +102,8 @@ def draw_label(img, text):
 
 def make_comparison(lq_bgr, sr_bgr):
     h, w = sr_bgr.shape[:2]
-    base = cv2.resize(lq_bgr, (w, h), interpolation=cv2.INTER_NEAREST)
-    draw_label(base, f'Input (LR x{SCALE})')
+    base = cv2.resize(lq_bgr, (w, h), interpolation=cv2.INTER_CUBIC)
+    draw_label(base, f'Bicubic x{SCALE}')
     draw_label(sr_bgr, 'NanoVSR')
     divider = np.full((h, 4, 3), 255, dtype=np.uint8)
     return np.hstack([base, divider, sr_bgr])
@@ -162,19 +165,22 @@ class FrameSink:
 
 def main():
     parser = argparse.ArgumentParser(description=f'NanoVSR {SCALE}x video upscaling demo')
-    parser.add_argument('--checkpoint', type=str, required=True, help='Path to a NanoVSR checkpoint (.pth)')
+    parser.add_argument('--model', choices=list(PRETRAINED), default='644k',
+                        help="Pretrained model, downloaded on first use; '226k-oneway' is the unidirectional streaming model")
+    parser.add_argument('--checkpoint', type=str, default=None,
+                        help='Path to a NanoVSR checkpoint (.pth); overrides --model')
     parser.add_argument('--input', type=str, required=True,
                         help='Low-resolution video file, or a directory of PNG/JPG frames')
     parser.add_argument('--output', type=str, default=None,
                         help=f"Output video path (default: '<input>_x{SCALE}.mp4' next to the input)")
     parser.add_argument('--chunk_size', type=int, default=15,
                         help='Temporal window T per forward pass (paper edge setting: 15); '
-                             'memory scales with chunk size and resolution')
+                             'memory scales with chunk size and resolution. Ignored by the unidirectional model')
     parser.add_argument('--fps', type=float, default=None,
                         help='Output frame rate (default: input FPS, or 25 for frame directories)')
     parser.add_argument('--max_frames', type=int, default=None, help='Process only the first N frames')
     parser.add_argument('--compare', action='store_true',
-                        help='Write a side-by-side LR vs. NanoVSR comparison video')
+                        help='Write a side-by-side bicubic vs. NanoVSR comparison video')
     parser.add_argument('--crf', type=int, default=18,
                         help='libx264 quality when ffmpeg is used (lower=better, ignored for mp4v fallback)')
     parser.add_argument('--no_audio', action='store_true',
@@ -184,12 +190,20 @@ def main():
                         help='Skip structural reparameterization (keep the multi-branch training topology)')
     args = parser.parse_args()
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    if device == 'cpu':
-        print("Warning: CUDA not available - running on CPU, this will be slow.")
+    if torch.cuda.is_available():
+        device = 'cuda'
+    elif torch.backends.mps.is_available():
+        device = 'mps'
+    else:
+        device = 'cpu'
+        print("Warning: no GPU available - running on CPU, this will be slow.")
     use_fp16 = args.fp16 and device == 'cuda'
 
-    model = load_model(args.checkpoint, device=device, use_switch_to_deploy=not args.no_deploy)
+    checkpoint_path = args.checkpoint or get_pretrained(args.model)
+    model = load_model(checkpoint_path, device=device, use_switch_to_deploy=not args.no_deploy)
+    streaming = isinstance(model, NanoVSROneway)
+    chunk_size = 1 if streaming else args.chunk_size
+    state = None
 
     frames_iter, total_frames, fps = open_input(args.input, args.fps)
     if args.max_frames is not None:
@@ -207,7 +221,7 @@ def main():
                 ncols=shutil.get_terminal_size().columns - 1)
 
     with torch.inference_mode():
-        for chunk in chunked(frames_iter, args.chunk_size):
+        for chunk in chunked(frames_iter, chunk_size):
             if processed == 0:
                 h, w = chunk[0].shape[:2]
                 tqdm.write(f"Input: {w}x{h} @ {fps:.2f} FPS -> output: {w * SCALE}x{h * SCALE}")
@@ -218,8 +232,11 @@ def main():
             lq_tensor = img2tensor_batch(chunk).unsqueeze(0).to(device)
 
             with autocast_ctx:
-                output = model(lq_tensor)
-            sr_batch = tensor2img_batch_bgr(output.float().squeeze(0))
+                if streaming:
+                    output, state = model.step(lq_tensor[0], state)
+                else:
+                    output = model(lq_tensor).squeeze(0)
+            sr_batch = tensor2img_batch_bgr(output.float())
 
             for idx in range(sr_batch.shape[0]):
                 sr_img = sr_batch[idx]
